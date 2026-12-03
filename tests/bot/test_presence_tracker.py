@@ -1,7 +1,7 @@
 """Unit and DB tests for app/bot/presence_tracker.py."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 from app.bot.activity import PlayingActivity
 from app.bot.presence_tracker import (
@@ -64,19 +64,55 @@ def test_order_by_recency_sorts_by_created_at_and_falls_back_to_index_zero():
         a.name for a in order_by_recency([_act("WE"), _act("RimWorld", created_at=T2)])
     ] == ["WE", "RimWorld"]
 
+    # Mixed naive (treated as UTC) and non-UTC offset (+02:00) datetimes sort in UTC.
+    naive_11_utc = datetime(2026, 12, 3, 11, 0)  # 11:00 UTC
+    plus2_12_30 = datetime(2026, 12, 3, 12, 30, tzinfo=timezone(timedelta(hours=2)))  # 10:30 UTC
+    utc_12 = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)  # 12:00 UTC
+    assert [
+        a.name
+        for a in order_by_recency(
+            [
+                _act("Naive11", created_at=naive_11_utc),
+                _act("Plus2_1230", created_at=plus2_12_30),
+                _act("UTC12", created_at=utc_12),
+            ]
+        )
+    ] == ["Plus2_1230", "Naive11", "UTC12"]
+
 
 def test_state_from_activities_pins_tracked_above_created_at_order():
     we = _act("WE", created_at=T1)
     cv = _act("CV", app_id="10000000000000002", created_at=T3)
-    cp = _act("CP", created_at=T2)
+    cp = _act("CP", app_id="10000000000000003", created_at=T2)
 
-    state = state_from_activities([we, cv, cp], tracked=cv)
-    assert state == UserPresenceState(
+    # Pinning an older activity (cp at T2) moves it above newer cv (T3).
+    pinned = state_from_activities([we, cv, cp], tracked=cp)
+    assert pinned == UserPresenceState(
+        active=("WE", "CV", "CP"),
+        tracked_application_id="10000000000000003",
+    )
+    assert pinned.tracked == "CP"
+    assert pinned.names == frozenset({"WE", "CV", "CP"})
+
+    # tracked=None uses created_at recency order.
+    unpinned = state_from_activities([we, cv, cp], tracked=None)
+    assert unpinned == UserPresenceState(
         active=("WE", "CP", "CV"),
         tracked_application_id="10000000000000002",
     )
-    assert state.tracked == "CV"
-    assert state.names == frozenset({"WE", "CP", "CV"})
+
+    # tracked not present in activities falls back to recency order.
+    missing_tracked = state_from_activities(
+        [we, cv, cp],
+        tracked=_act("NotRunning", app_id="10000000000000009"),
+    )
+    assert missing_tracked == unpinned
+
+    # Empty activities yields empty state.
+    assert state_from_activities([], tracked=cp) == UserPresenceState(
+        active=(),
+        tracked_application_id=None,
+    )
 
 
 def test_case_1_same_set_duplicate_and_reorder_with_note_application_id():
@@ -130,6 +166,30 @@ def test_case_2_stop_all_activities():
     assert d.next_state == UserPresenceState(active=(), tracked_application_id=None)
 
 
+def test_unseeded_resolve_transition_seeds_from_before_and_notes_application_id():
+    # First sighting (prev=None): seeds state from `before`, stops on empty `after`.
+    d_stop = resolve_transition(
+        None,
+        [_act("WE", created_at=T1), _act("RimWorld", created_at=T2)],
+        [],
+    )
+    assert d_stop.reconcile is True
+    assert d_stop.before_name == "RimWorld"
+    assert d_stop.after_activity is None
+    assert d_stop.next_state == UserPresenceState(active=(), tracked_application_id=None)
+
+    # First sighting same-set: was_unseeded=True emits note_activity even when before and after
+    # already share the same application_id.
+    rw = _act("RimWorld", app_id="10000000000000000")
+    d_same = resolve_transition(None, [rw], [rw])
+    assert d_same.reconcile is False
+    assert d_same.note_activity == rw
+    assert d_same.next_state == UserPresenceState(
+        active=("RimWorld",),
+        tracked_application_id="10000000000000000",
+    )
+
+
 def test_case_3_added_single_and_simultaneous_multi_add():
     # Adding RimWorld on top of WE promotes RimWorld above WE.
     we_state = UserPresenceState(active=("WE",), tracked_application_id=None)
@@ -154,6 +214,22 @@ def test_case_3_added_single_and_simultaneous_multi_add():
         tracked_application_id="10000000000000001",
     )
 
+    # Previously tracked activity exits while a new activity enters in the same update.
+    prev = UserPresenceState(active=("WE", "Hades"), tracked_application_id="10000000000000005")
+    celeste = _act("Celeste", app_id="10000000000000006", created_at=T3)
+    d3 = resolve_transition(
+        prev,
+        [_act("WE"), _act("Hades")],
+        [_act("WE"), celeste],
+    )
+    assert d3.reconcile is True
+    assert d3.before_name == "Hades"
+    assert d3.after_activity == celeste
+    assert d3.next_state == UserPresenceState(
+        active=("WE", "Celeste"),
+        tracked_application_id="10000000000000006",
+    )
+
 
 def test_case_4_and_case_5_shrink_and_three_app_stack_fallback():
     stack = UserPresenceState(active=("WE", "CP", "CV"), tracked_application_id=None)
@@ -161,7 +237,22 @@ def test_case_4_and_case_5_shrink_and_three_app_stack_fallback():
     # Case 4: background WE exits while CV stays -> no reconcile, shrinks to ('CP', 'CV').
     d4 = resolve_transition(stack, [_act("WE"), _act("CP"), _act("CV")], [_act("CP"), _act("CV")])
     assert d4.reconcile is False
+    assert d4.note_activity is None
     assert d4.next_state == UserPresenceState(active=("CP", "CV"), tracked_application_id=None)
+
+    # Case 4 with tracked gaining an application_id in the same shrink update -> emits note_activity.
+    cv_with_id = _act("CV", app_id="10000000000000007")
+    d4_note = resolve_transition(
+        stack,
+        [_act("WE"), _act("CP"), _act("CV")],
+        [_act("CP"), cv_with_id],
+    )
+    assert d4_note.reconcile is False
+    assert d4_note.note_activity == cv_with_id
+    assert d4_note.next_state == UserPresenceState(
+        active=("CP", "CV"),
+        tracked_application_id="10000000000000007",
+    )
 
     # Case 5: CV exits while [WE, CP] remain (WE at index 0!) -> falls back to CP, not WE.
     d5 = resolve_transition(stack, [_act("WE"), _act("CP"), _act("CV")], [_act("WE"), _act("CP")])

@@ -28,7 +28,8 @@ def usable_application_id(value: object) -> str | None:
     return str(value)
 
 
-def _utc_datetime(value: object) -> datetime | None:
+def utc_datetime(value: object) -> datetime | None:
+    """Return ``value`` as a timezone-aware UTC datetime, or None if not a datetime."""
     if not isinstance(value, datetime):
         return None
     if value.tzinfo is None:
@@ -58,7 +59,7 @@ def playing_activities(member: discord.Member) -> list[PlayingActivity]:
         seen.add(name)
         start = getattr(activity, "start", None)
         started_at = start if isinstance(start, datetime) else None
-        created_at = _utc_datetime(getattr(activity, "created_at", None))
+        created_at = utc_datetime(getattr(activity, "created_at", None))
         found.append(
             PlayingActivity(
                 name=name,

@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.activity import PlayingActivity
+from app.bot.activity import PlayingActivity, utc_datetime
 from app.bot.session_manager import get_ongoing_session, resolve_alias
 
 _MIN_UTC = datetime.min.replace(tzinfo=UTC)
@@ -46,14 +46,6 @@ class PresenceDecision:
     note_activity: PlayingActivity | None = None
 
 
-def _as_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
 def order_by_recency(activities: Sequence[PlayingActivity]) -> list[PlayingActivity]:
     """Order activities from oldest (index 0) to most recent (index -1).
 
@@ -64,14 +56,17 @@ def order_by_recency(activities: Sequence[PlayingActivity]) -> list[PlayingActiv
     items = list(activities)
     if not any(act.created_at is not None for act in items):
         return list(reversed(items))
+
+    def _sort_key(pair: tuple[int, PlayingActivity]) -> tuple[bool, datetime, int]:
+        idx, act = pair
+        utc = utc_datetime(act.created_at)
+        has_created = utc is not None
+        if utc is None:
+            utc = _MIN_UTC
+        return (has_created, utc, -idx)
+
     indexed = list(enumerate(items))
-    indexed.sort(
-        key=lambda pair: (
-            pair[1].created_at is not None,
-            _as_utc(pair[1].created_at) or _MIN_UTC,
-            -pair[0],
-        )
-    )
+    indexed.sort(key=_sort_key)
     return [act for _, act in indexed]
 
 
@@ -141,8 +136,7 @@ def resolve_transition(
             return act
         return None
 
-    # Case 1: Same activity set (in-order duplicate guild delivery or reorder).
-    if after_names == base.names:
+    def _stay_decision(active: tuple[str, ...]) -> PresenceDecision:
         note = _note_if_needed(base.tracked)
         next_app_id = (
             note.application_id if note is not None else base.tracked_application_id
@@ -151,9 +145,13 @@ def resolve_transition(
             reconcile=False,
             before_name=None,
             after_activity=None,
-            next_state=UserPresenceState(base.active, next_app_id),
+            next_state=UserPresenceState(active, next_app_id),
             note_activity=note,
         )
+
+    # Case 1: Same activity set (in-order duplicate guild delivery or reorder).
+    if after_names == base.names:
+        return _stay_decision(base.active)
 
     # Case 1b: Lagging unchanged-set event from another guild carries no transition.
     if not was_unseeded and before_names == after_names:
@@ -195,17 +193,7 @@ def resolve_transition(
 
     # Case 4: Set shrunk, tracked activity is still running.
     if base.tracked in after_names:
-        note = _note_if_needed(base.tracked)
-        next_app_id = (
-            note.application_id if note is not None else base.tracked_application_id
-        )
-        return PresenceDecision(
-            reconcile=False,
-            before_name=None,
-            after_activity=None,
-            next_state=UserPresenceState(surviving, next_app_id),
-            note_activity=note,
-        )
+        return _stay_decision(surviving)
 
     # Case 5: Set shrunk, tracked activity exited while other activities remain.
     chosen = after_by_name[surviving[-1]]
@@ -223,7 +211,11 @@ _loop_states: weakref.WeakKeyDictionary[
 _generation: int = 0
 
 
-def _current_states() -> dict[str, UserPresenceState]:
+def _peek_states() -> dict[str, UserPresenceState] | None:
+    return _loop_states.get(asyncio.get_running_loop())
+
+
+def _ensure_states() -> dict[str, UserPresenceState]:
     loop = asyncio.get_running_loop()
     states = _loop_states.get(loop)
     if states is None:
@@ -238,7 +230,8 @@ def presence_tracker_generation() -> int:
 
 
 def get_presence_state(user_id: str) -> UserPresenceState | None:
-    return _current_states().get(user_id)
+    states = _peek_states()
+    return states.get(user_id) if states is not None else None
 
 
 def set_presence_state(
@@ -249,15 +242,18 @@ def set_presence_state(
 ) -> None:
     if expected_generation is not None and expected_generation != _generation:
         return
-    _current_states()[user_id] = state
+    _ensure_states()[user_id] = state
 
 
 def clear_presence_state(user_id: str) -> None:
-    _current_states().pop(user_id, None)
+    states = _peek_states()
+    if states is not None:
+        states.pop(user_id, None)
 
 
 def tracked_presence_user_ids() -> list[str]:
-    return list(_current_states().keys())
+    states = _peek_states()
+    return list(states.keys()) if states is not None else []
 
 
 def reset_presence_tracker() -> None:
