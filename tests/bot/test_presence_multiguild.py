@@ -695,3 +695,82 @@ async def test_db_error_clears_tracker_and_non_playing_or_untracked_stay_isolate
 
     await _fire(untracked_id, [], ["Hades"])
     assert get_presence_state(untracked_id) is None
+
+
+async def test_first_boot_on_ready_does_not_overwrite_live_transition_during_tree_sync(
+    db, monkeypatch
+):
+    user = await make_user(db)
+    alpha = await make_game(db, "Alpha")
+    await make_alias(db, alpha.id, "Alpha")
+    beta = await make_game(db, "Beta")
+    await make_alias(db, beta.id, "Beta")
+    alpha_session = await make_session(
+        db,
+        user.discord_id,
+        alpha.id,
+        start_time=dt(hours_ago=1),
+        status=SessionStatus.ONGOING,
+        source=SessionSource.BOT,
+    )
+    _patch_queue(monkeypatch)
+    _patch_db(monkeypatch, db)
+
+    monkeypatch.setattr(bot_main, "_startup_reconciliation_done", False)
+    monkeypatch.setattr(bot_main, "_startup_reconciliation_running", False)
+    monkeypatch.setattr(bot_main, "_views_registered", True)
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(bot_main, "get_redis", lambda: fake_redis)
+    monkeypatch.setattr(bot_main, "_heartbeat_loop", MagicMock(is_running=lambda: True))
+    monkeypatch.setattr(bot_main, "_membership_rebuild_loop", MagicMock(is_running=lambda: True))
+    monkeypatch.setattr(bot_main, "_rebuild_membership", AsyncMock())
+    monkeypatch.setattr(bot_main.settings, "discord_guild_ids", "")
+
+    sync_entered = asyncio.Event()
+    sync_release = asyncio.Event()
+
+    async def gated_sync(*_args, **_kwargs):
+        sync_entered.set()
+        await sync_release.wait()
+
+    monkeypatch.setattr(bot_main.tree, "sync", gated_sync)
+
+    uid = int(user.discord_id)
+    g1_member = _member(user.discord_id, ["Alpha"])
+    g2_member = _member(user.discord_id, ["Alpha"])
+    g1_ns = SimpleNamespace(
+        id=1,
+        chunked=True,
+        unavailable=False,
+        members=[g1_member],
+        get_member=lambda member_id: g1_ns.members[0] if member_id == uid else None,
+    )
+    g2_ns = SimpleNamespace(
+        id=2,
+        chunked=True,
+        unavailable=False,
+        members=[g2_member],
+        get_member=lambda member_id: g2_ns.members[0] if member_id == uid else None,
+    )
+    guilds = [cast(discord.Guild, g2_ns), cast(discord.Guild, g1_ns)]
+
+    with patch.object(discord.Client, "guilds", new_callable=PropertyMock, return_value=guilds):
+        ready_task = asyncio.create_task(bot_main.on_ready())
+        await sync_entered.wait()
+
+        after_m = _member(user.discord_id, ["Beta"], guild=g1_ns)
+        g1_ns.members = [after_m]
+        await bot_main.on_presence_update(g1_member, after_m)
+
+        sync_release.set()
+        await ready_task
+
+    await db.refresh(alpha_session)
+    assert alpha_session.status == SessionStatus.COMPLETED
+    sessions = await _sessions_for(db, user.discord_id)
+    assert [s.status for s in sessions] == [SessionStatus.COMPLETED, SessionStatus.ONGOING]
+    assert not any(s.status == SessionStatus.ERROR for s in sessions)
+    beta_game = await db.get(Game, sessions[1].game_id)
+    assert beta_game is not None and beta_game.primary_name == "Beta"
+    assert get_presence_state(user.discord_id) == UserPresenceState(("Beta",), None)
+    assert bot_main._startup_reconciliation_done is True
