@@ -6,7 +6,7 @@ Tracks game sessions for users who have logged into the app (exist in users tabl
 """
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
 import discord
 import structlog
@@ -418,6 +418,7 @@ async def _note_and_commit(
     activity: PlayingActivity | None,
     db: AsyncSession | None = None,
 ) -> None:
+    """Persist ``activity.application_id`` if present, using ``db`` or opening a short session."""
     if activity is None or activity.application_id is None:
         return
     if db is not None:
@@ -435,6 +436,7 @@ async def _reconcile_and_track(
     decision: PresenceDecision,
     expected_generation: int,
 ) -> None:
+    """Run ``reconcile_user`` for ``decision`` and update tracker state (or clear on error)."""
     with structlog.contextvars.bound_contextvars(trace_id=new_trace_id()):
         from app.bot.reconcile import reconcile_user
 
@@ -463,9 +465,17 @@ async def _reconcile_and_track(
 async def _seed_unseeded_multi_before(
     db: AsyncSession,
     discord_id: str,
-    before_acts: list[PlayingActivity],
+    before_acts: Sequence[PlayingActivity],
     after_names: frozenset[str],
 ) -> UserPresenceState:
+    """Seed pre-event tracker state from DB for an unseeded multi-activity transition.
+
+    When the live ONGOING session matches a ``before`` activity, ``tracked_application_id``
+    is left ``None`` so ``resolve_transition`` still surfaces an unseen ``application_id``
+    via ``note_activity``. When nothing matches (stale ONGOING row), pin an exited
+    ``before`` activity as ``fallback`` so ``_live`` detects the mismatch and marks the
+    stale row ``ERROR`` rather than falsely completing it.
+    """
     matched = await match_ongoing_activity(db, discord_id, before_acts)
     if matched is not None:
         return UserPresenceState(

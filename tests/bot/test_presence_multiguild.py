@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import discord
@@ -55,26 +56,32 @@ def _member(
     activities: list[str | tuple[str, dict] | discord.BaseActivity],
     *,
     guild: object | None = None,
-) -> SimpleNamespace:
+) -> discord.Member:
     built = [
         act if isinstance(act, discord.BaseActivity) else _make_activity(act)
         for act in activities
     ]
-    return SimpleNamespace(
-        id=int(discord_id),
-        bot=False,
-        activities=built,
-        guild=guild,
+    return cast(
+        discord.Member,
+        SimpleNamespace(
+            id=int(discord_id),
+            bot=False,
+            activities=built,
+            guild=guild,
+        ),
     )
 
 
-def _guild(gid: int, member_ids: list[str], *, chunked: bool = True) -> SimpleNamespace:
+def _guild(gid: int, member_ids: list[str], *, chunked: bool = True) -> discord.Guild:
     ids = {int(uid) for uid in member_ids}
-    return SimpleNamespace(
-        id=gid,
-        chunked=chunked,
-        unavailable=False,
-        get_member=lambda uid: object() if uid in ids else None,
+    return cast(
+        discord.Guild,
+        SimpleNamespace(
+            id=gid,
+            chunked=chunked,
+            unavailable=False,
+            get_member=lambda uid: object() if uid in ids else None,
+        ),
     )
 
 
@@ -118,6 +125,8 @@ async def test_concurrent_multiguild_switch_deduplicates_without_error_or_second
     db, monkeypatch
 ):
     user = await make_user(db)
+    cv = await make_game(db, "CyberVision")
+    await make_alias(db, cv.id, "CyberVision")
     cp = await make_game(db, "Cyberpunk 2077")
     await make_alias(db, cp.id, "Cyberpunk 2077")
     await make_session(
@@ -160,6 +169,8 @@ async def test_concurrent_multiguild_switch_deduplicates_without_error_or_second
     assert opens["count"] == 1
     assert reconcile_calls["count"] == 1
     assert [s.status for s in sessions] == [SessionStatus.COMPLETED, SessionStatus.ONGOING]
+    assert sessions[0].game_id == cp.id
+    assert sessions[1].game_id == cv.id
 
 
 async def test_concurrent_multiguild_switch_protects_stitch_resume(db, monkeypatch):
@@ -250,6 +261,7 @@ async def test_multiguild_in_order_rapid_round_trip(db, monkeypatch):
 async def test_lagging_unchanged_set_ticks_open_zero_db_sessions(db, monkeypatch):
     u1 = await make_user(db, discord_id="111111111111111111", username="u1")
     u2 = await make_user(db, discord_id="222222222222222222", username="u2")
+    u3 = await make_user(db, discord_id="333333333333333333", username="u3")
     _patch_queue(monkeypatch)
     opens = _patch_db(monkeypatch, db)
 
@@ -271,6 +283,48 @@ async def test_lagging_unchanged_set_ticks_open_zero_db_sessions(db, monkeypatch
     await _fire(u2.discord_id, ["WE", "RimWorld"], ["RimWorld", "WE"])
     assert opens["count"] == 0
     assert get_presence_state(u2.discord_id) == UserPresenceState(("RimWorld",), None)
+
+    await _fire(u3.discord_id, [], ["Alpha"])
+    await _fire(u3.discord_id, ["Alpha"], ["Beta"])
+    assert get_presence_state(u3.discord_id) == UserPresenceState(("Beta",), None)
+
+    opens["count"] = 0
+    await _fire(u3.discord_id, ["Alpha"], ["Alpha"])
+    assert opens["count"] == 0
+    assert get_presence_state(u3.discord_id) == UserPresenceState(("Beta",), None)
+    u3_sessions = await _sessions_for(db, u3.discord_id)
+    assert [s.status for s in u3_sessions] == [SessionStatus.COMPLETED, SessionStatus.ONGOING]
+    beta = await db.get(Game, u3_sessions[1].game_id)
+    assert beta is not None and beta.primary_name == "Beta"
+
+
+async def test_multi_activity_tracked_stays_ongoing_on_background_exit_then_completes(
+    db, monkeypatch
+):
+    user = await make_user(db)
+    _patch_queue(monkeypatch)
+    opens = _patch_db(monkeypatch, db)
+
+    await _fire(user.discord_id, [], ["WE"])
+    await _fire(user.discord_id, ["WE"], ["WE", "RimWorld"])
+
+    opens["count"] = 0
+    await _fire(user.discord_id, ["WE", "RimWorld"], ["RimWorld", "WE"])
+    await _fire(user.discord_id, ["RimWorld", "WE"], ["RimWorld"])
+    assert opens["count"] == 0
+
+    mid_sessions = await _sessions_for(db, user.discord_id)
+    assert [s.status for s in mid_sessions] == [SessionStatus.COMPLETED, SessionStatus.ONGOING]
+    rim_game = await db.get(Game, mid_sessions[1].game_id)
+    assert rim_game is not None and rim_game.primary_name == "RimWorld"
+
+    await _fire(user.discord_id, ["RimWorld"], [])
+    final_sessions = await _sessions_for(db, user.discord_id)
+    assert [s.status for s in final_sessions] == [
+        SessionStatus.COMPLETED,
+        SessionStatus.COMPLETED,
+    ]
+    assert get_presence_state(user.discord_id) == UserPresenceState((), None)
 
 
 async def test_multi_activity_two_app_lifecycle_and_exit_to_background(db, monkeypatch):
@@ -339,6 +393,8 @@ async def test_simultaneous_multi_add_on_seeded_empty_picks_latest_created_at(db
 
 async def test_three_app_stack_with_merged_alias_keeps_cyberpunk_unbroken(db, monkeypatch):
     user = await make_user(db)
+    we_game = await make_game(db, "WE")
+    await make_alias(db, we_game.id, "WE")
     cp_game = await make_game(db, "Cyberpunk 2077")
     await make_alias(db, cp_game.id, "Cyberpunk 2077")
     await make_alias(db, cp_game.id, "CyberVision")
@@ -369,6 +425,9 @@ async def test_three_app_stack_with_merged_alias_keeps_cyberpunk_unbroken(db, mo
     final_cp = [s for s in final_sessions if s.game_id == cp_game.id]
     assert len(final_cp) == 1
     assert final_cp[0].status == SessionStatus.COMPLETED
+    ongoing = [s for s in final_sessions if s.status == SessionStatus.ONGOING]
+    assert len(ongoing) == 1
+    assert ongoing[0].game_id == we_game.id
 
 
 async def test_unseeded_multi_activity_recovery_all_three_subcases(db, monkeypatch):
@@ -386,6 +445,8 @@ async def test_unseeded_multi_activity_recovery_all_three_subcases(db, monkeypat
 
     monkeypatch.setattr(reconcile_mod, "reconcile_user", counting_reconcile)
 
+    we = await make_game(db, "WE")
+    await make_alias(db, we.id, "WE")
     rim = await make_game(db, "RimWorld")
     rim_alias = await make_alias(db, rim.id, "RimWorld")
     hades = await make_game(db, "Hades")
@@ -432,6 +493,10 @@ async def test_unseeded_multi_activity_recovery_all_three_subcases(db, monkeypat
     assert s2.status == SessionStatus.COMPLETED
     assert not any(s.status == SessionStatus.ERROR for s in u2_sessions)
     assert [s.status for s in u2_sessions] == [SessionStatus.COMPLETED, SessionStatus.ONGOING]
+    assert u2_sessions[1].game_id == we.id
+    assert get_presence_state(u2.discord_id) == UserPresenceState(
+        active=("WE",), tracked_application_id=None
+    )
 
     # Subcase C: stale ONGOING=Hades, [WE, RimWorld] -> [WE]
     u3 = await make_user(db, discord_id="333333333333333333", username="u3")
@@ -447,8 +512,14 @@ async def test_unseeded_multi_activity_recovery_all_three_subcases(db, monkeypat
     await _fire(u3.discord_id, ["WE", "RimWorld"], ["WE"])
 
     await db.refresh(s3)
+    u3_sessions = await _sessions_for(db, u3.discord_id)
     assert calls["n"] == 1
     assert s3.status == SessionStatus.ERROR
+    assert [s.status for s in u3_sessions] == [SessionStatus.ERROR, SessionStatus.ONGOING]
+    assert u3_sessions[1].game_id == we.id
+    assert get_presence_state(u3.discord_id) == UserPresenceState(
+        active=("WE",), tracked_application_id=None
+    )
 
 
 async def test_reconnect_on_ready_clears_stale_state_and_blocks_inflight_writeback(
@@ -556,6 +627,7 @@ async def test_guild_departures_clear_last_guild_including_inflight_and_keep_rem
         )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
+        assert not r_task.done()
         release.set()
         await asyncio.gather(p_task, r_task)
 
