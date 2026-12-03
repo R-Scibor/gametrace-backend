@@ -12,9 +12,10 @@ import discord
 import structlog
 from discord import app_commands
 from discord.ext import tasks
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import layout, membership, replies
-from app.bot.activity import playing_activity, playing_started_at
+from app.bot.activity import PlayingActivity, playing_activities
 from app.bot.interaction_guard import (
     Action,
     claim_cooldown,
@@ -23,6 +24,21 @@ from app.bot.interaction_guard import (
     try_acquire_followup,
 )
 from app.bot.panel import PERSISTENT_VIEWS, PanelView
+from app.bot.presence_tracker import (
+    PresenceDecision,
+    UserPresenceState,
+    clear_presence_state,
+    get_presence_state,
+    match_ongoing_activity,
+    presence_tracker_generation,
+    reset_presence_tracker,
+    resolve_transition,
+    set_presence_state,
+    state_from_activities,
+    tracked_presence_user_ids,
+)
+from app.bot.session_lock import is_user_locked, locked_user_ids, user_session_lock
+from app.bot.session_manager import get_user_if_tracked
 from app.core.bot_heartbeat import (
     BOT_HEARTBEAT_KEY,
     BOT_STARTED_AT_KEY,
@@ -90,6 +106,7 @@ async def run_startup_reconciliation(db, guilds) -> None:
 @bot.event
 async def on_ready():
     global _views_registered
+    reset_presence_tracker()
     logger.info("Bot connected as %s", bot.user)
     await tree.sync()
     logger.info("Slash commands synced.")
@@ -149,6 +166,11 @@ async def on_member_join(member: discord.Member):
 
 @bot.event
 async def on_member_remove(member: discord.Member):
+    uid = str(member.id)
+    if get_presence_state(uid) is not None or is_user_locked(uid):
+        async with user_session_lock(None, uid):
+            if not membership.is_visible(bot.guilds, uid, exclude_guild_id=member.guild.id):
+                clear_presence_state(uid)
     await membership.on_member_remove(get_redis(), bot.guilds, member)
 
 
@@ -160,7 +182,12 @@ async def on_guild_join(guild: discord.Guild):
 
 @bot.event
 async def on_guild_remove(guild: discord.Guild):
-    # bot.guilds no longer contains the guild here.
+    # bot.guilds no longer contains the guild here (exclude_guild_id is defensive).
+    candidates = set(tracked_presence_user_ids()) | set(locked_user_ids())
+    for uid in candidates:
+        async with user_session_lock(None, uid):
+            if not membership.is_visible(bot.guilds, uid, exclude_guild_id=guild.id):
+                clear_presence_state(uid)
     await _rebuild_membership()
 
 
@@ -387,46 +414,127 @@ async def panel_command_error(
     raise error
 
 
+async def _note_and_commit(
+    activity: PlayingActivity | None,
+    db: AsyncSession | None = None,
+) -> None:
+    if activity is None or activity.application_id is None:
+        return
+    if db is not None:
+        await note_application_id(db, activity.name, activity.application_id)
+        await db.commit()
+        return
+    async with AsyncSessionLocal() as session:
+        await note_application_id(session, activity.name, activity.application_id)
+        await session.commit()
+
+
+async def _reconcile_and_track(
+    db: AsyncSession,
+    discord_id: str,
+    decision: PresenceDecision,
+    expected_generation: int,
+) -> None:
+    with structlog.contextvars.bound_contextvars(trace_id=new_trace_id()):
+        from app.bot.reconcile import reconcile_user
+
+        after = decision.after_activity
+        try:
+            await reconcile_user(
+                db,
+                discord_id,
+                before_name=decision.before_name,
+                before_application_id=None,
+                after_name=after.name if after is not None else None,
+                after_application_id=after.application_id if after is not None else None,
+                after_started_at=after.started_at if after is not None else None,
+                gap=False,
+            )
+        except Exception:
+            clear_presence_state(discord_id)
+            raise
+        set_presence_state(
+            discord_id,
+            decision.next_state,
+            expected_generation=expected_generation,
+        )
+
+
+async def _seed_unseeded_multi_before(
+    db: AsyncSession,
+    discord_id: str,
+    before_acts: list[PlayingActivity],
+    after_names: frozenset[str],
+) -> UserPresenceState:
+    matched = await match_ongoing_activity(db, discord_id, before_acts)
+    if matched is not None:
+        return UserPresenceState(
+            state_from_activities(before_acts, tracked=matched).active,
+            None,
+        )
+    fallback = next(
+        (act for act in before_acts if act.name not in after_names),
+        before_acts[0],
+    )
+    return state_from_activities(before_acts, tracked=fallback)
+
+
 @bot.event
 async def on_presence_update(before: discord.Member, after: discord.Member):
     # Ignore bots
     if after.bot:
         return
 
-    discord_id = str(after.id)
-    before_pair = playing_activity(before)
-    after_pair = playing_activity(after)
-    before_name = before_pair[0] if before_pair is not None else None
-    before_application_id = before_pair[1] if before_pair is not None else None
-    after_name = after_pair[0] if after_pair is not None else None
-    after_application_id = after_pair[1] if after_pair is not None else None
-    if before_name == after_name:
-        if after_name is not None and after_application_id is not None:
-            async with AsyncSessionLocal() as db:
-                await note_application_id(db, after_name, after_application_id)
-                await db.commit()
+    before_acts = playing_activities(before)
+    after_acts = playing_activities(after)
+    if not before_acts and not after_acts:
         return
 
-    with structlog.contextvars.bound_contextvars(trace_id=new_trace_id()):
-        from app.bot.reconcile import reconcile_user
-        from app.bot.session_lock import user_session_lock
-        from app.bot.session_manager import get_user_if_tracked
+    discord_id = str(after.id)
+    before_names = frozenset(act.name for act in before_acts)
+    after_names = frozenset(act.name for act in after_acts)
+
+    # Pre-lock fast path for unseeded same-set ticks: preserve untracked-user
+    # lock isolation while still noting an arriving application_id.
+    if get_presence_state(discord_id) is None and before_names == after_names:
+        await _note_and_commit(after_acts[0])
+        return
+
+    async with user_session_lock(None, discord_id):
+        gen = presence_tracker_generation()
+        prev = get_presence_state(discord_id)
+
+        if prev is None and len(before_acts) > 1 and before_names != after_names:
+            async with AsyncSessionLocal() as db:
+                if await get_user_if_tracked(db, discord_id) is None:
+                    return
+                prev = await _seed_unseeded_multi_before(
+                    db, discord_id, before_acts, after_names
+                )
+                decision = resolve_transition(prev, before_acts, after_acts)
+                if not decision.reconcile:
+                    await _note_and_commit(decision.note_activity, db)
+                    set_presence_state(
+                        discord_id, decision.next_state, expected_generation=gen
+                    )
+                    return
+                await _reconcile_and_track(db, discord_id, decision, gen)
+                return
+
+        decision = resolve_transition(prev, before_acts, after_acts)
+        if not decision.reconcile:
+            await _note_and_commit(decision.note_activity)
+            if prev is not None:
+                set_presence_state(
+                    discord_id, decision.next_state, expected_generation=gen
+                )
+            return
 
         async with AsyncSessionLocal() as db:
-            async with user_session_lock(db, discord_id):
-                user = await get_user_if_tracked(db, discord_id)
-                if user is None:
-                    return
-                await reconcile_user(
-                    db,
-                    discord_id,
-                    before_name=before_name,
-                    before_application_id=before_application_id,
-                    after_name=after_name,
-                    after_application_id=after_application_id,
-                    after_started_at=playing_started_at(after),
-                    gap=False,
-                )
+            if await get_user_if_tracked(db, discord_id) is None:
+                clear_presence_state(discord_id)
+                return
+            await _reconcile_and_track(db, discord_id, decision, gen)
 
 
 if __name__ == "__main__":
