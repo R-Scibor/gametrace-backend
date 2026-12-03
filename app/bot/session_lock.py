@@ -45,8 +45,23 @@ def _lock_for(user_id: str) -> asyncio.Lock:
     return lock
 
 
+def is_user_locked(user_id: str) -> bool:
+    """True when ``user_id`` currently holds its in-process lock, without allocating one."""
+    if _locks_loop_id != id(asyncio.get_running_loop()):
+        return False
+    lock = _user_locks.get(user_id)
+    return lock is not None and lock.locked()
+
+
+def locked_user_ids() -> list[str]:
+    """Snapshot of user ids whose in-process lock is currently held."""
+    if _locks_loop_id != id(asyncio.get_running_loop()):
+        return []
+    return [uid for uid, lock in _user_locks.items() if lock.locked()]
+
+
 @asynccontextmanager
-async def user_session_lock(db: AsyncSession, user_id: str):
+async def user_session_lock(db: AsyncSession | None, user_id: str):
     """Serialize session mutations for one user within this bot process.
 
     ``db`` is accepted for call-site compatibility; locking is in-process.
