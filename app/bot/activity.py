@@ -1,10 +1,19 @@
-"""Playing activity from a Discord member."""
+"""Playing activities from a Discord member."""
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import discord
 
 _MIN_APPLICATION_ID = 10**16
+
+
+@dataclass(frozen=True)
+class PlayingActivity:
+    name: str
+    application_id: str | None = None
+    started_at: datetime | None = None
+    created_at: datetime | None = None
 
 
 def usable_application_id(value: object) -> str | None:
@@ -19,17 +28,47 @@ def usable_application_id(value: object) -> str | None:
     return str(value)
 
 
-def _playing(member: discord.Member) -> discord.Game | discord.Activity | None:
+def utc_datetime(value: object) -> datetime | None:
+    """Return ``value`` as a timezone-aware UTC datetime, or None if not a datetime."""
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def playing_activities(member: discord.Member) -> list[PlayingActivity]:
+    """All playing activities in Discord order, deduplicated by exact name (first-seen wins)."""
+    seen: set[str] = set()
+    found: list[PlayingActivity] = []
     for activity in member.activities:
         if isinstance(activity, discord.Game) and activity.name:
-            return activity
-        if (
+            app_id: str | None = None
+        elif (
             isinstance(activity, discord.Activity)
             and activity.type == discord.ActivityType.playing
             and activity.name
         ):
-            return activity
-    return None
+            app_id = usable_application_id(getattr(activity, "application_id", None))
+        else:
+            continue
+
+        name = activity.name
+        if name in seen:
+            continue
+        seen.add(name)
+        start = getattr(activity, "start", None)
+        started_at = start if isinstance(start, datetime) else None
+        created_at = utc_datetime(getattr(activity, "created_at", None))
+        found.append(
+            PlayingActivity(
+                name=name,
+                application_id=app_id,
+                started_at=started_at,
+                created_at=created_at,
+            )
+        )
+    return found
 
 
 def playing_activity(member: discord.Member) -> tuple[str, str | None] | None:
@@ -37,21 +76,16 @@ def playing_activity(member: discord.Member) -> tuple[str, str | None] | None:
 
     A ``discord.Game`` has no application id. The id is not a second key.
     """
-    activity = _playing(member)
-    if activity is None:
+    activities = playing_activities(member)
+    if not activities:
         return None
-    name = activity.name
-    if not name:
-        return None
-    if isinstance(activity, discord.Game):
-        return name, None
-    return name, usable_application_id(getattr(activity, "application_id", None))
+    first = activities[0]
+    return first.name, first.application_id
 
 
 def playing_started_at(member: discord.Member) -> datetime | None:
     """When Discord says the first playing activity started (``timestamps.start``), or None."""
-    activity = _playing(member)
-    if activity is None:
+    activities = playing_activities(member)
+    if not activities:
         return None
-    start = getattr(activity, "start", None)
-    return start if isinstance(start, datetime) else None
+    return activities[0].started_at

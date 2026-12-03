@@ -2,7 +2,7 @@
 
 The bot is the only writer of `source=BOT` sessions. It runs as the `bot` service in `docker-compose.yml` and shares the database with the API.
 
-Source: `app/bot/main.py`, `app/bot/commands.py`, `app/bot/session_manager.py`, `app/bot/self_healing.py`.
+Source: `app/bot/main.py`, `app/bot/commands.py`, `app/bot/presence_tracker.py`, `app/bot/activity.py`, `app/bot/session_manager.py`, `app/bot/self_healing.py`.
 
 ## What it does
 
@@ -150,9 +150,9 @@ Required permissions in that channel:
 
 ## Presence tracking
 
-`on_presence_update` fires whenever any cached member changes activity. The `on_presence_update` handler does:
+`on_presence_update` fires whenever any cached member changes activity across any mutual guild. Before calling `reconcile_user`, `app/bot/presence_tracker.py` deduplicates per-guild fan-out and stabilizes multi-activity sets under the per-user in-process lock (`app/bot/session_lock.py`, acquired before opening a DB session). Once a transition reaches `reconcile_user`, the handler does:
 
-1. **Filter:** ignore bots. When the playing-game name is unchanged, store a usable `application_id` on that name's alias if the column is null, then return. That write does not start, close, or enqueue a session.
+1. **Filter:** ignore bots and non-playing updates (empty before and after playing lists). When an unseeded same-set update carries a usable `application_id` on the first activity, store it on that name's alias if null and return without allocating a per-user lock.
 2. **Gate:** look up the user in `users` via `get_user_if_tracked`. If they haven't run `/register` or `/login`, return — the bot is "blind" to non-registered users. Accounts scheduled for deletion (`purge_at IS NOT NULL`) are treated the same way — `get_user_if_tracked` returns `None` for them, so presence writes stop the instant a deletion is scheduled.
 3. **Resolve game:** for an active game name, find or create a `games` row via `game_aliases.discord_process_name`. New games are inserted as a stub (just the process name) and queued for async enrichment via Celery.
 4. **Apply transition** to the user's current `ONGOING` session (if any):
@@ -166,6 +166,12 @@ Required permissions in that channel:
 | same string | same string | Note the application id when the column is null. No session write. No enrich queue. |
 
 Only one `ONGOING` session per user is allowed at a time — this is invariant the handler relies on.
+
+### Multi-guild deduplication and multi-activity stack
+
+- **Per-guild deduplication:** Discord dispatches `PRESENCE_UPDATE` once per mutual guild. Under `user_session_lock`, the first guild to deliver a transition reconciles with Postgres and updates the user's in-process `UserPresenceState`. Subsequent in-order guild copies see `after_names == tracked_names` and return with zero DB queries (so direct `A → B` switches never stamp the new `B` row `ERROR` or overwrite a stitch-resumed session). Lagging unchanged-set ticks (`before_names == after_names` on a seeded user) are also dropped with no DB writes.
+- **Multi-activity recency stack:** `playing_activities` (`app/bot/activity.py`) extracts all playing activities in Discord order (first-seen wins per exact name) along with `created_at`. The tracker maintains a recency-ordered stack (`active: tuple[str, ...]`, sorted by `created_at` ascending on a cold seed or multi-add, falling back to index-0 only when `created_at` is absent). Reordering `member.activities` or closing an untracked background activity leaves the tracked session untouched; launching a new activity promotes it; closing the tracked activity falls back to the previous activity in the stack (e.g., exiting a modpack Rich Presence keeps the underlying game unbroken when both share `game_id`, or starts the remaining background app at `now`).
+- **Lifecycle invalidation:** `on_ready` synchronously calls `reset_presence_tracker()` before any `await` and increments a monotonic generation counter so stale pre-reconnect state is discarded and in-flight pre-reset tasks cannot write back old state. `on_member_remove` and `on_guild_remove` check `is_visible` inside `user_session_lock` (including locked-but-unseeded users via `is_user_locked` / `locked_user_ids`) and clear tracker state when no remaining guild sees the user. On any exception inside `reconcile_user`, the user's tracker entry is cleared.
 
 ### Session start time
 
@@ -253,7 +259,7 @@ ONGOING row in the first pass (the demo account excluded):
      a game launched while the bot was down would never be recorded.
 ```
 
-A row from the first pass that disappears before its lock is taken (for example the user closed it in the app) is not reopened. Only players who had no ONGOING row when the pass began get a new session.
+A row from the first pass that disappears before its lock is taken (for example the user closed it in the app) is not reopened. Only players who had no ONGOING row when the pass began get a new session. Inside `user_session_lock`, Self-Healing skips any user who already has tracker state in the current generation (reconciled live while `tree.sync()` or `_rebuild_membership()` was awaiting), merges playing activities across all mutual guilds, prefers any activity whose alias matches the open `ONGOING.game_id` (falling back to the latest `created_at` when none matches), and seeds the tracker (or clears it on exception).
 
 Sessions transitioned to `ERROR` are surfaced to the user via the Dashboard banner (`pending_errors` in `/stats/dashboard` and `/stats/summary`). The user resolves them by either supplying an `end_time` (`PATCH /sessions/{id}` → `COMPLETED`) or discarding them (`DELETE /api/v1/sessions/{id}` → soft-deleted). PATCH is also bound by the 48h duration cap and the 5-minute future grace. A client that always sends `end_time=now` will 422 when `now - start_time > 48h`; trash the row instead.
 

@@ -92,3 +92,30 @@ async def test_concurrent_users_do_not_block_each_other():
 
     await asyncio.gather(holder(), other())
     assert order == ["holder:in", "other:in", "other:out", "holder:out"]
+
+
+async def test_lock_accepts_none_db_and_reports_locked_state_without_allocating():
+    from app.bot import session_lock
+
+    assert session_lock.is_user_locked("never-seen-user") is False
+    assert "never-seen-user" not in session_lock._user_locks
+    assert "never-seen-user" not in session_lock.locked_user_ids()
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def holder() -> None:
+        async with user_session_lock(None, "inspect-user"):
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(holder())
+    await entered.wait()
+    assert session_lock.is_user_locked("inspect-user") is True
+    assert "inspect-user" in session_lock.locked_user_ids()
+
+    release.set()
+    await task
+
+    assert session_lock.is_user_locked("inspect-user") is False
+    assert "inspect-user" not in session_lock.locked_user_ids()
