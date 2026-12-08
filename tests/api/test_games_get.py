@@ -20,7 +20,7 @@ async def test_returns_game_shape_and_playtime(authed_client, db, user):
     assert data["id"] == game.id
     assert data["primary_name"] == "Hollow Knight"
     assert data["total_seconds"] == 5400
-    # last_played = max(start_time), matching the library card
+    # last_played is counted from the session end, matching the library card
     assert data["last_played"].startswith("2026-03-05")
     assert data["is_ignored"] is False
     assert data["is_accepted"] is None
@@ -143,3 +143,57 @@ async def test_last_played_of_a_game_with_only_error_sessions_falls_back_to_them
     listed = (await authed_client.get("/api/v1/games")).json()["items"]
     row = next(g for g in listed if g["id"] == game.id)
     assert _parse(row["last_played"]) == start
+
+
+async def test_last_played_ignores_a_newer_error_session_that_has_an_end(authed_client, db, user):
+    # A running session that turns ERROR can still get an end. It stays an ERROR session, so
+    # it is left out while the game has a non-ERROR session.
+    game = await make_game(db, primary_name="ErrorWithEnd")
+    good_start = datetime(2026, 3, 5, 20, 0, tzinfo=UTC)
+    good_end = datetime(2026, 3, 5, 21, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, good_start, good_end)
+    err_start = datetime(2026, 3, 8, 20, 0, tzinfo=UTC)
+    err_end = datetime(2026, 3, 8, 22, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, err_start, err_end, status=SessionStatus.ERROR)
+
+    card = (await authed_client.get(URL.format(game.id))).json()
+    stats = (await authed_client.get(f"/api/v1/games/{game.id}/stats")).json()
+    listed = (await authed_client.get("/api/v1/games")).json()["items"]
+    row = next(g for g in listed if g["id"] == game.id)
+
+    assert _parse(card["last_played"]) == good_end
+    assert _parse(stats["last_played"]) == good_end
+    assert _parse(row["last_played"]) == good_end
+
+
+async def test_last_played_of_only_error_sessions_with_an_end_is_that_end(authed_client, db, user):
+    # All sessions ERROR: the library card falls back to them and uses the end.
+    game = await make_game(db, primary_name="OnlyErrorWithEnd")
+    start = datetime(2026, 3, 8, 20, 0, tzinfo=UTC)
+    end = datetime(2026, 3, 8, 22, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, start, end, status=SessionStatus.ERROR)
+
+    card = (await authed_client.get(URL.format(game.id))).json()
+    assert _parse(card["last_played"]) == end
+
+
+async def test_last_played_ignores_newer_flicker_and_soft_deleted_rows(authed_client, db, user):
+    game = await make_game(db, primary_name="Noise")
+    good_start = datetime(2026, 3, 5, 20, 0, tzinfo=UTC)
+    good_end = datetime(2026, 3, 5, 21, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, good_start, good_end)
+    f = datetime(2026, 3, 8, 20, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, f, f + timedelta(seconds=30), is_flicker=True)
+    d = datetime(2026, 3, 9, 20, 0, tzinfo=UTC)
+    await make_session(
+        db, user.discord_id, game.id, d, d + timedelta(hours=1), deleted_at=datetime.now(UTC)
+    )
+
+    card = (await authed_client.get(URL.format(game.id))).json()
+    stats = (await authed_client.get(f"/api/v1/games/{game.id}/stats")).json()
+    listed = (await authed_client.get("/api/v1/games")).json()["items"]
+    row = next(g for g in listed if g["id"] == game.id)
+
+    assert _parse(card["last_played"]) == good_end
+    assert _parse(stats["last_played"]) == good_end
+    assert _parse(row["last_played"]) == good_end

@@ -575,3 +575,21 @@ async def test_search_q_underscore_matches_literal_underscore(authed_client, db,
     body = resp.json()
     assert body["total"] == 1
     assert body["items"][0]["primary_name"] == "foo_bar"
+
+
+async def test_sort_by_last_played_uses_session_ends_not_starts(authed_client, db, user):
+    # "Broken" started first but its ERROR session ends after "Short" ended. Two visible
+    # completed sessions of one user never overlap, so an ERROR session (outside the overlap
+    # constraint) is what makes the start order differ from the end order.
+    # Ordered by start, Short would be first. Ordered by end, Broken is first.
+    broken = await make_game(db, "Broken")
+    short = await make_game(db, "Short")
+    await make_session(
+        db, user.discord_id, broken.id, dt(hours_ago=10), dt(hours_ago=1), status=SessionStatus.ERROR
+    )
+    await make_session(db, user.discord_id, short.id, dt(hours_ago=3), dt(hours_ago=2))
+
+    resp = await authed_client.get("/api/v1/games?sort=last_played")
+
+    names = [g["primary_name"] for g in resp.json()["items"]]
+    assert names == ["Broken", "Short"]
