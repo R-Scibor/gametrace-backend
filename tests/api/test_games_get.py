@@ -113,3 +113,33 @@ async def test_last_played_of_an_error_session_without_end_is_its_start(authed_c
 
     card = (await authed_client.get(URL.format(game.id))).json()
     assert _parse(card["last_played"]) == start
+
+
+async def test_last_played_ignores_a_newer_error_session_like_the_stats_endpoint(authed_client, db, user):
+    # The stats endpoint leaves ERROR sessions out. The library card and the game must agree
+    # with it, otherwise the two screens can name different days.
+    game = await make_game(db, primary_name="Agree")
+    good_start = datetime(2026, 3, 5, 20, 0, tzinfo=UTC)
+    good_end = datetime(2026, 3, 5, 21, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, good_start, good_end)
+    err_start = datetime(2026, 3, 8, 20, 0, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, err_start, None, status=SessionStatus.ERROR)
+
+    card = (await authed_client.get(URL.format(game.id))).json()
+    stats = (await authed_client.get(f"/api/v1/games/{game.id}/stats")).json()
+    listed = (await authed_client.get("/api/v1/games")).json()["items"]
+    row = next(g for g in listed if g["id"] == game.id)
+
+    assert _parse(stats["last_played"]) == good_end
+    assert _parse(card["last_played"]) == good_end
+    assert _parse(row["last_played"]) == good_end
+
+
+async def test_last_played_of_a_game_with_only_error_sessions_falls_back_to_them(authed_client, db, user):
+    game = await make_game(db, primary_name="OnlyBroken")
+    start = datetime(2026, 3, 5, 21, 28, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, start, None, status=SessionStatus.ERROR)
+
+    listed = (await authed_client.get("/api/v1/games")).json()["items"]
+    row = next(g for g in listed if g["id"] == game.id)
+    assert _parse(row["last_played"]) == start

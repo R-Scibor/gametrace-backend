@@ -81,7 +81,12 @@ def _playtime_expr():
 def _last_played_expr():
     """Most recent moment the game was played, counted from the session end, the same
     definition as the game stats endpoint (see `last_played_at`)."""
-    return func.max(last_played_at()).label("last_played")
+    # ERROR sessions are left out, like in the game stats, so both name the same moment.
+    # A game whose sessions are all ERROR still gets a value from them.
+    without_errors = func.max(
+        case((GameSession.status != SessionStatus.ERROR, last_played_at()), else_=None)
+    )
+    return func.coalesce(without_errors, func.max(last_played_at())).label("last_played")
 
 
 def _game_response(
