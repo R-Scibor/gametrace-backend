@@ -749,7 +749,8 @@ async def get_game(
     session for the game (also covers a non-existent id). Deliberately does NOT
     apply is_ignored / library-visibility filters — the caller navigated here by
     id, so an ignored or NEEDS_REVIEW game still resolves (mirrors /{id}/stats).
-    total_seconds/last_played match the library card (COMPLETED + ONGOING-live).
+    total_seconds/last_played match the library card: total_seconds counts COMPLETED sessions
+    and the ONGOING one live, last_played is counted from the session end (see _last_played_expr).
     """
     row = (
         await db.execute(
