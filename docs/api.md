@@ -192,7 +192,7 @@ Tapping a stats bar drills into the library: e.g. `?developer=<name>&sort=playti
 - `items` — current page; each row is `GameResponse` (`id`, `primary_name`, `cover_image_url`, `cover_source`, `enrichment_status`, `is_ignored`, `is_accepted`, `total_seconds`, `last_played`).
 - `cover_image_url` contract: a leading `/` (e.g. `/covers/{id}.jpg`, written by `PUT /admin/games/{id}/cover`) is relative and must be resolved against the API base URL; a `cover_source=EXTERNAL` value is an absolute IGDB CDN URL and is used as-is. Both cases can also be `null`.
 - `total_seconds` — the caller's lifetime playtime for the game (seconds). `COMPLETED` sessions count their `duration_seconds`; the active `ONGOING` session counts live (`now() - start_time`); `ERROR` sessions count `0`. Soft-deleted and flicker sessions excluded.
-- `last_played` — ISO-8601 timestamp of the most recent session `start_time` for the game (`ERROR`/`ONGOING` included), or `null`.
+- `last_played` — ISO-8601 timestamp of the most recent moment the game was played, counted from the session **end** (`end_time`). A session still running (`ONGOING`) counts as the current time. `ERROR` sessions are left out, exactly as in `GET /games/{id}/stats`, so the library card and the game page agree. Only when all of a game's sessions are `ERROR` does it fall back to them (an `ERROR` session without an end counts from its `start_time`). `null` when there is no visible session.
 
 **Breaking change:** Previously returned a bare `GameResponse[]`. Mobile clients must read `items` and `total`.
 
