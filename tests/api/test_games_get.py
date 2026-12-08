@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
-from tests.factories import make_game, make_pref, make_session, make_user
+from app.models.session import SessionStatus
+from tests.factories import dt, make_game, make_pref, make_session, make_user
 
 URL = "/api/v1/games/{}"
 
@@ -68,3 +69,47 @@ async def test_other_users_game_not_accessible(authed_client, db, user):
     resp = await authed_client.get(URL.format(game.id))
     # Caller has no sessions for this game → 404
     assert resp.status_code == 404
+
+
+def _parse(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+async def test_last_played_is_the_session_end_and_matches_stats(authed_client, db, user):
+    # A session that starts on one day and ends after midnight: last played is the end.
+    game = await make_game(db, primary_name="Night Owl")
+    start = datetime(2026, 3, 5, 21, 28, tzinfo=UTC)
+    end = datetime(2026, 3, 5, 23, 25, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, start, end)
+
+    card = (await authed_client.get(URL.format(game.id))).json()
+    stats = (await authed_client.get(f"/api/v1/games/{game.id}/stats")).json()
+    listed = (await authed_client.get("/api/v1/games")).json()["items"]
+    row = next(g for g in listed if g["id"] == game.id)
+
+    assert _parse(card["last_played"]) == end
+    assert _parse(stats["last_played"]) == end
+    assert _parse(row["last_played"]) == end
+
+
+async def test_last_played_of_a_running_session_is_now(authed_client, db, user):
+    game = await make_game(db, primary_name="Live")
+    await make_session(
+        db, user.discord_id, game.id, dt(hours_ago=3), None, status=SessionStatus.ONGOING
+    )
+    before = datetime.now(UTC)
+    card = (await authed_client.get(URL.format(game.id))).json()
+    stats = (await authed_client.get(f"/api/v1/games/{game.id}/stats")).json()
+    after = datetime.now(UTC)
+
+    for value in (card["last_played"], stats["last_played"]):
+        assert before - timedelta(seconds=5) <= _parse(value) <= after + timedelta(seconds=5)
+
+
+async def test_last_played_of_an_error_session_without_end_is_its_start(authed_client, db, user):
+    game = await make_game(db, primary_name="Broken")
+    start = datetime(2026, 3, 5, 21, 28, tzinfo=UTC)
+    await make_session(db, user.discord_id, game.id, start, None, status=SessionStatus.ERROR)
+
+    card = (await authed_client.get(URL.format(game.id))).json()
+    assert _parse(card["last_played"]) == start

@@ -30,7 +30,7 @@ from app.schemas.stats import (
     TrendResponse,
 )
 from app.services.library_visibility import library_visible_filter
-from app.services.session_visibility import visible_session
+from app.services.session_visibility import last_played_at, visible_session
 
 
 async def summary_for_user(
@@ -773,7 +773,7 @@ async def game_stats_for_user(
         GameSession.duration_seconds,
         func.extract("epoch", func.now() - GameSession.start_time),
     ).cast(Integer)
-    last_activity = func.coalesce(GameSession.end_time, GameSession.start_time)
+    last_activity = last_played_at()
 
     stmt = select(
         func.coalesce(func.sum(duration), 0).label("total_seconds"),

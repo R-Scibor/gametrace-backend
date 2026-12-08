@@ -44,7 +44,7 @@ from app.services.library_visibility import (
     library_visible_filter,
     review_inbox_filter,
 )
-from app.services.session_visibility import visible_session
+from app.services.session_visibility import last_played_at, visible_session
 from app.services.stats import game_stats_for_user
 
 router = APIRouter()
@@ -79,7 +79,9 @@ def _playtime_expr():
 
 
 def _last_played_expr():
-    return func.max(GameSession.start_time).label("last_played")
+    """Most recent moment the game was played, counted from the session end, the same
+    definition as the game stats endpoint (see `last_played_at`)."""
+    return func.max(last_played_at()).label("last_played")
 
 
 def _game_response(

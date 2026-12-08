@@ -40,7 +40,7 @@ async def test_ongoing_session_counts_live(authed_client, db, user):
     assert data["session_count"] == 1
     # ~7200s elapsed; allow scheduling slack
     assert 7000 <= data["total_seconds"] <= 7400
-    # last_played falls back to start_time for an ONGOING session
+    # last_played of an ONGOING session is now (covered by test_games_get)
     assert data["last_played"] is not None
 
 
